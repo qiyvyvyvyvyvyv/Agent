@@ -1,5 +1,12 @@
 import json
 import os
+from internal.concurrency import VERSIONS, Access, digest_of, fault_delay, resolve
+from internal.concurrency.atomic import (
+    atomic_write_text,
+    detect_newline,
+    read_exact,
+    restore_newline,
+)
 from internal.schema.message import ToolDefinition
 from internal.tools.registry import BaseTool
 class EditFileTool(BaseTool):
@@ -45,11 +52,20 @@ class EditFileTool(BaseTool):
             },
         )
 
+    def access(self, args: str) -> Access:
+        """edit 是"又读又写"：两个集合都要声明，否则写/读冲突会漏检"""
+        target = resolve(self.work_dir, json.loads(args).get("path", ""))
+        return Access(read=frozenset({target.key}), write=frozenset({target.key}))
+
     def execute(self, args: str) -> str:
         """
         执行工具
         :param args: 参数格式 {"path": "文件路径", "old_text": "原有文本", "new_text": "新文本"}
         :return: 返回结果
+
+        整个过程（读 -> 决策 -> 写）都在 Registry 为它持有的写锁内，
+        所以单次调用内部的 TOCTOU 从根上不存在：
+        没有任何别的调用能在这个窗口里插进来改这个文件。
         """
         try:
             input_args = json.loads(args)
@@ -59,22 +75,34 @@ class EditFileTool(BaseTool):
         path = input_args.get("path", "")
         old_text = input_args.get("old_text", "")
         new_text = input_args.get("new_text", "")
-        full_path = os.path.join(self.work_dir, path)
-        # 先把文件内容读取出来
+        # 路径归一化：大小写、正反斜杠、".."、符号链接全部折叠成同一个身份
+        target = resolve(self.work_dir, path)
+        # 先把文件内容读取出来（按原始字节读，保留 \r\n，否则写回时会把整文件行尾改掉）
         try:
-            with open(full_path, "r", encoding="utf-8") as f:
-                original_content = f.read()
+            raw, original_content = read_exact(target.path)
         except OSError as e:
             raise RuntimeError(f"读取文件失败，请确认路径是否正确: {e}") from e
+        newline_style = detect_newline(raw)
+
+        # L3：跨调用/跨 Turn 的窗口靠这里 —— "我要改的，必须是我读到的那一版"
+        VERSIONS.check(target.key, digest_of(raw))
+
+        # 故障注入点：生产环境不设置 CLAW_TOOL_DELAY_MS 时这里什么都不做
+        fault_delay("edit_file")
+
         # 进行模糊匹配替换
         new_content = fuzzy_replace(original_content, old_text, new_text)
-        # 将修改后的内容写回文件
+        # L2 归一化会把 CRLF 变成 LF，写回前还原成文件原本的风格
+        new_content = restore_newline(new_content, newline_style)
+        if new_content == original_content:
+            raise RuntimeError("old_text 与 new_text 相同，文件未发生变化，已跳过写入")
+        # 将修改后的内容写回文件（同目录临时文件 + os.replace，任何读者都看不到半截文件）
         try:
-            with open(full_path, "w", encoding="utf-8") as f:
-                f.write(new_content)
+            atomic_write_text(target.path, new_content, mode_from=target.path)
         except OSError as e:
             raise RuntimeError(f"写回文件失败: {e}") from e
-        return f"✅ 成功修改文件: {path}"
+        rev = VERSIONS.commit(target.key, digest_of(new_content.encode("utf-8")))
+        return f"✅ 成功修改文件: {path}（rev={rev}）"
 
 def fuzzy_replace(original_content: str, old_text: str, new_text: str) -> str:
     """

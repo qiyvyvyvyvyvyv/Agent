@@ -1,5 +1,7 @@
 import json
 import os
+from internal.concurrency import VERSIONS, Access, digest_of, fault_delay, resolve
+from internal.concurrency.atomic import atomic_write_text, read_exact
 from internal.schema.message import ToolDefinition
 from internal.tools.registry import BaseTool
 class WriteFileTool(BaseTool):
@@ -39,6 +41,11 @@ class WriteFileTool(BaseTool):
             },
         )
 
+    def access(self, args: str) -> Access:
+        """整文件覆盖：只写不读"""
+        target = resolve(self.work_dir, json.loads(args).get("path", ""))
+        return Access(write=frozenset({target.key}))
+
     def execute(self, args: str) -> str:
         """
         工具执行
@@ -51,8 +58,16 @@ class WriteFileTool(BaseTool):
             raise RuntimeError(f"参数解析失败: {e}") from e
         path = input_args.get("path", "")
         content = input_args.get("content", "")
-        # 拼接工作区路径和文件路径
-        full_path = os.path.join(self.work_dir, path)
+        # 拼接工作区路径，并归一化成统一的身份（大小写/斜杠/".."都折叠）
+        target = resolve(self.work_dir, path)
+        # 覆盖一个已存在的文件时，"我看到的是哪一版"同样成立：
+        # 基于旧内容写的整文件覆盖，会把别人的改动整片抹掉。
+        if os.path.isfile(target.path):
+            try:
+                raw, _ = read_exact(target.path)
+            except OSError as e:
+                raise RuntimeError(f"读取原文件失败，请确认路径是否正确: {e}") from e
+            VERSIONS.check(target.key, digest_of(raw))
         # 自动创建父目录（对应 Go 的 os.MkdirAll）
         try:
             # 作用：创建 `full_path` 文件所在的目录（多级目录），目录已存在也不会报错。**
@@ -66,12 +81,14 @@ class WriteFileTool(BaseTool):
             # - `exist_ok=True`：如果这个目录**已经存在，不抛异常，直接跳过**
             # - 如果不加 `exist_ok=True`，目录已存在时会抛出 `FileExistsError`
             # > 对比：`os.mkdir()` 只能创建**单级目录**，上级目录不存在就报错；`makedirs` 可以一口气建好所有上级文件夹。
-            os.makedirs(os.path.dirname(full_path), exist_ok=True)
+            os.makedirs(os.path.dirname(target.path), exist_ok=True)
         except OSError as e:
             raise RuntimeError(f"创建父目录失败: {e}") from e
+        fault_delay("write_file")
         try:
-            with open(full_path, "w", encoding="utf-8") as f:
-                f.write(content)
+            # 原子写：要么整份旧内容，要么整份新内容，不存在"写了一半"
+            atomic_write_text(target.path, content)
         except OSError as e:
             raise RuntimeError(f"写入文件失败: {e}") from e
-        return f"成功将内容写入到文件: {path}"
+        rev = VERSIONS.commit(target.key, digest_of(content.encode("utf-8")))
+        return f"成功将内容写入到文件: {path}（rev={rev}）"

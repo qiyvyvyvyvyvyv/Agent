@@ -1,5 +1,6 @@
 import json
 import subprocess
+from internal.concurrency import Access
 from internal.schema.message import ToolDefinition
 from internal.tools.registry import BaseTool
 class BashTool(BaseTool):
@@ -9,6 +10,16 @@ class BashTool(BaseTool):
         :param work_dir: 工作区
         """
         self.work_dir = work_dir
+
+    def access(self, args: str) -> Access:
+        """bash 能碰工作区里的任何东西，所以只能声明 wildcard
+
+        代价是：一批调用里只要有 bash，整批就退化成串行（调度器会打印原因）。
+        这是刻意的保守选择 —— 用"少一点并行"换"绝不半装执行"。
+        另外，bash 改过的文件不需要额外通知版本账本：L3 的 digest 是在锁内
+        重新算的，改没改一比就知道。
+        """
+        return Access(wildcard=True)
 
     def name(self) -> str:
         """

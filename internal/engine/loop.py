@@ -1,6 +1,7 @@
 """
     Agent 引擎
 """
+from internal.concurrency.scheduler import plan_turn, run_turn
 from internal.provider.interface import LLMProvider
 from internal.provider.openai import OpenAIProvider
 from internal.schema.message import Message, ROLE_SYSTEM, ROLE_USER
@@ -72,14 +73,31 @@ class AgentEngine:
                 log.info("[Engine] 模型未请求调用工具，任务宣告完成。")
                 break
             log.info("[Engine] 模型请求调用 %d 个工具...", len(action_resp.tool_calls))
-            for tool_call in action_resp.tool_calls:
-                log.info("  -> 🛠️ 执行工具: %s, 参数: %s", tool_call.name,
-                         tool_call.arguments)
-                result = self.registry.execute(tool_call)
+            # ================= L4：先把这一批调用的依赖关系算清楚 =================
+            #
+            # 模型在一个 assistant message 里给出的顺序，就是它声明的 happens-before。
+            # 我们不猜语义，只按"资源是否冲突"把它翻译成一张分层图：
+            #   同层 = 互不冲突 = 可以真并行
+            #   跨层 = 有冲突   = 必须按声明顺序串行
+            plan = plan_turn(self.registry.access_for, action_resp.tool_calls)
+            for level, layer in enumerate(plan.layers):
+                names = ", ".join(f"#{i} {plan.calls[i].name}" for i in layer)
+                log.info("  [波次 %d/%d] 并行执行: %s", level + 1, len(plan.layers), names)
+            for i, j, why in plan.reasons:
+                log.info("  [串行] #%d 必须在 #%d 之后：%s", i, j, why)
+
+            report = run_turn(self.registry, plan)
+
+            # 结果必须按**声明顺序**回写：OpenAI 协议要求 tool_call_id 一一对应，
+            # 并行完成的顺序是乱的，按完成顺序回写会让模型把结果对错调用。
+            for idx, tool_call in enumerate(action_resp.tool_calls):
+                result = report.results[idx]
+                log.info("  -> 🛠️ #%d %s (%.0fms)", idx, tool_call.name,
+                         report.seconds[idx] * 1000)
                 if result.is_error:
                     log.info("  -> ❌ 工具执行报错: %s", result.output)
                 else:
                     log.info("  -> ✅ 工具执行成功 (返回 %d 字节)", len(result.output))
-                observation_msg =Message(role=ROLE_USER, content=result.output, tool_call_id=tool_call.id, )
+                observation_msg = Message(role=ROLE_USER, content=result.output, tool_call_id=tool_call.id, )
                 # 将工具执行结果添加到上下文历史
                 context_history.append(observation_msg)
