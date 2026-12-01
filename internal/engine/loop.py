@@ -2,10 +2,12 @@
     Agent 引擎
 """
 from internal.concurrency.scheduler import plan_turn, run_turn
-from internal.provider.interface import LLMProvider
 from internal.provider.openai import OpenAIProvider
 from internal.schema.message import Message, ROLE_SYSTEM, ROLE_USER
 from internal.tools.registry import Registry
+# 引擎只依赖抽象 Reporter 接口，不依赖飞书等具体渠道实现：
+# 既符合依赖倒置，也避免 loop <-> feishu.bot 互相导入形成循环依赖。
+from internal.engine.Reporter import Reporter
 
 """
     logging模块解释
@@ -33,7 +35,7 @@ class AgentEngine:
         self.work_dir = work_dir                # 工作区目录
         self.enable_thinking = enable_thinking  # 是否启用思考模式
 
-    def run(self, user_prompt: str) -> None:
+    def run(self, user_prompt: str, reporter: Reporter) -> None:
         log.info("[Engine] 引擎启动，锁定工作区: %s", self.work_dir)
         log.info("[Engine] 慢思考模式 (Thinking Phase): %s", self.enable_thinking)
         context_history: list[Message] = [Message(
@@ -48,6 +50,7 @@ class AgentEngine:
             available_tools = self.registry.get_available_tools()
             # ================= Phase 1: 慢思考 =================
             if self.enable_thinking:
+                reporter.on_thinking()
                 log.info("[Engine][Phase 1] 剥夺工具访问权，强制进入慢思考与规划阶段...")
                 try:
                     # 传入 None 剥夺工具
@@ -70,6 +73,7 @@ class AgentEngine:
                 print(f"🤖 [对外回复]: {action_resp.content}")
             # ================= 执行判断 =================
             if len(action_resp.tool_calls) == 0:
+                reporter.on_message(action_resp.content)
                 log.info("[Engine] 模型未请求调用工具，任务宣告完成。")
                 break
             log.info("[Engine] 模型请求调用 %d 个工具...", len(action_resp.tool_calls))
@@ -82,8 +86,11 @@ class AgentEngine:
             plan = plan_turn(self.registry.access_for, action_resp.tool_calls)
             for level, layer in enumerate(plan.layers):
                 names = ", ".join(f"#{i} {plan.calls[i].name}" for i in layer)
+                args = ", ".join(f"{plan.calls[i].name}({plan.calls[i].arguments})" for i in layer)
+                reporter.on_tool_call(f"  [波次 {level + 1}/{len(plan.layers)}] 并行执行: {names}", args)
                 log.info("  [波次 %d/%d] 并行执行: %s", level + 1, len(plan.layers), names)
             for i, j, why in plan.reasons:
+                reporter.on_tool_call(f"  [串行] {i} 必须在 {j} 之后：{why}", '')
                 log.info("  [串行] #%d 必须在 #%d 之后：%s", i, j, why)
 
             report = run_turn(self.registry, plan)
@@ -95,8 +102,10 @@ class AgentEngine:
                 log.info("  -> 🛠️ #%d %s (%.0fms)", idx, tool_call.name,
                          report.seconds[idx] * 1000)
                 if result.is_error:
+                    reporter.on_tool_result(tool_call.name, result.output, result.is_error)
                     log.info("  -> ❌ 工具执行报错: %s", result.output)
                 else:
+                    reporter.on_tool_result(tool_call.name, result.output, result.is_error)
                     log.info("  -> ✅ 工具执行成功 (返回 %d 字节)", len(result.output))
                 observation_msg = Message(role=ROLE_USER, content=result.output, tool_call_id=tool_call.id, )
                 # 将工具执行结果添加到上下文历史
