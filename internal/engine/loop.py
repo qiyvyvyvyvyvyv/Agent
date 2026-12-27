@@ -8,6 +8,7 @@ from internal.tools.registry import Registry
 # 引擎只依赖抽象 Reporter 接口，不依赖飞书等具体渠道实现：
 # 既符合依赖倒置，也避免 loop <-> feishu.bot 互相导入形成循环依赖。
 from internal.engine.Reporter import Reporter
+from internal.context.composer import PromptComposer
 
 """
     logging模块解释
@@ -34,13 +35,13 @@ class AgentEngine:
         self.registry = registry                # 工具注册表
         self.work_dir = work_dir                # 工作区目录
         self.enable_thinking = enable_thinking  # 是否启用思考模式
+        self.composer = PromptComposer(work_dir) # 组装提示词
 
     def run(self, user_prompt: str, reporter: Reporter) -> None:
         log.info("[Engine] 引擎启动，锁定工作区: %s", self.work_dir)
         log.info("[Engine] 慢思考模式 (Thinking Phase): %s", self.enable_thinking)
-        context_history: list[Message] = [Message(
-            role=ROLE_SYSTEM,content="You are py-tiny-claw, an expert coding assistant. You have fullaccess to tools in theworkspace.",),
-            Message(role=ROLE_USER,content=user_prompt,),]
+        system_msg = self.composer.build()
+        context_history: list[Message] = [system_msg, Message(role=ROLE_USER, content=user_prompt), ]
         # 轮数计数器
         turn_count = 0
         while True:

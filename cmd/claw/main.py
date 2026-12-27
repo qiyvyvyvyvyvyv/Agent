@@ -112,6 +112,7 @@ def main():
     # 工作区目录锁定为当前进程的工作目录：所有文件工具（读写编辑）和命令执行
     # 都被限制在这个目录下，防止 Agent 越界操作其他路径。
     work_dir = os.getcwd()
+    work_dir += "/workspace"
 
     # 构造大模型 Provider：入参为模型名。
     # 说明：当前工厂内部实际固定使用 DeepSeek 兼容接口（base_url 指向 api.deepseek.com），
